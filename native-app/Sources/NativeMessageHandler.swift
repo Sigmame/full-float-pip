@@ -58,6 +58,9 @@ class NativeMessageHandler {
 
     func startListening() {
         guard !isListening else { return }
+        // Let the writer catch EPIPE even if the host didn't inherit Chrome's
+        // signal disposition. Only change the Native Messaging output pipe.
+        _ = fcntl(outputHandle.fileDescriptor, F_SETNOSIGPIPE, 1)
         isListening = true
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -141,12 +144,13 @@ class NativeMessageHandler {
                 let lengthData = Data(bytes: &length, count: 4)
 
                 // 2. Write JSON message body
-                self.outputHandle.write(lengthData)
-                self.outputHandle.write(jsonData)
+                // Chrome can disconnect immediately after requesting close.
+                // Use the throwing API so EPIPE doesn't raise an NSException.
+                try self.outputHandle.write(contentsOf: lengthData + jsonData)
 
                 NSLog("[FloatVideo] Sent message summary: \(self.summarizeOutgoingMessage(message))")
             } catch {
-                NSLog("[FloatVideo] Failed to serialize message: \(error)")
+                NSLog("[FloatVideo] Failed to send message: \(error)")
             }
         }
     }

@@ -62,9 +62,16 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
     private var currentSite: String = "generic"
     private var currentVideoTime: Double = 0
     private var hasInjectedJS = false
-    private var hasInjectedAdSkip = false
-    private var lastAdSkipCount = 0
-    private var lastAdFFCount = 0
+    private var wantsPlayback = true
+    private var lastProgress: TimeInterval = 0
+    private let playbackClock: () -> TimeInterval
+    private var polling = false
+    private var watchRetried = false
+    private var embedFailed = false
+    private var hasWatchVideo = false
+    private var lastWatchStatus = ""
+    private var playbackGeneration = 0
+    private var isYouTubeWatch: Bool { currentSite == "youtube" && loadingStrategy == .fullPageInject }
     private var isPostingSyntheticClick = false
     private var playerPrefs: [String: Any]?
     private var prefsApplyDeadline: Date?
@@ -75,9 +82,6 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
     // loadVideo would permanently disable the YouTube embed fallback.
     private var httpServerPortProvider: (() -> UInt16)?
     private var loadingOverlay: NSView?
-    private var hasTriedYouTubeEmbedFallback = false
-    private var youtubeEmbedFallbackURL: URL?
-    private var youtubeFallbackWorkItem: DispatchWorkItem?
     private var reinjectLayoutWorkItem: DispatchWorkItem?
 
     private enum LoadingStrategy {
@@ -110,7 +114,9 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         case topLeft, topRight, bottomLeft, bottomRight
     }
 
-    init(videoWidth: CGFloat, videoHeight: CGFloat, videoTitle: String) {
+    init(videoWidth: CGFloat, videoHeight: CGFloat, videoTitle: String,
+         playbackClock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.playbackClock = playbackClock
         self.videoTitle = videoTitle
 
         let titleBarHeight: CGFloat = 30
@@ -461,13 +467,16 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         // Save parameters for NavigationDelegate use
         self.currentSite = site
         self.currentVideoTime = currentTime
+        watchRetried = false
+        embedFailed = false
+        hasWatchVideo = false
         self.currentPageURL = url
         self.httpServerPortProvider = httpServerPortProvider
         self.playerPrefs = playerPrefs
         self.hasInjectedJS = false
         self.loadingStrategy = .fullPageInject
-        resetYouTubeFallbackState()
-        installPlayerPrefsSeedScript()
+        reinjectLayoutWorkItem?.cancel()
+        installPlayerScripts()
 
         if site == "youtube" {
             // One-line capture summary so caption/audio problems are attributable
@@ -489,11 +498,13 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
             NSLog("[FloatVideo] playerPrefs received: track=\(trackDesc) audio=\(audioDesc) lsKeys=\(lsCount) rate=\(rate)")
         }
 
-        // Suspend all media playback while overlay is visible, prevent audio during loading
-        webView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+        // The watch page must be able to produce a frame while we wait for it.
+        // A temporary YouTube media URL may belong to an ad or expire in WebKit.
+        if site != "youtube" {
+            webView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+        }
 
-        // Priority 1: Direct video source URL
-        if let videoSrc = videoSrc, !videoSrc.isEmpty {
+        if site != "youtube", let videoSrc = videoSrc, !videoSrc.isEmpty {
             self.loadingStrategy = .directVideo
             let html = buildVideoHTML(videoSrc: videoSrc, currentTime: currentTime)
             webView.loadHTMLString(html, baseURL: URL(string: videoSrc))
@@ -503,13 +514,13 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
 
         // Priority 2: YouTube -- prefer watch page + JS injection, keep embed as fallback
         if site == "youtube" {
-            refreshYouTubeEmbedFallbackURLIfNeeded()
-
-            if !url.isEmpty, let pageURL = URL(string: url) {
+            if !url.isEmpty, let pageURL = YouTubePlayback.watchURL(url, at: currentTime) ?? URL(string: url) {
                 let loadPage = { [weak self] in
-                    self?.loadingStrategy = .fullPageInject
-                    self?.webView.load(URLRequest(url: pageURL))
-                    NSLog("[FloatVideo] Loading YouTube full page for JS injection: \(url)")
+                    guard let self = self, self.isYouTubeWatch else { return }
+                    self.lastProgress = self.playbackClock()
+                    self.startUpdateTimer()
+                    self.webView.load(URLRequest(url: pageURL))
+                    NSLog("[FloatVideo] Loading YouTube watch page at \(Int(currentTime))s")
                 }
 
                 if !cookies.isEmpty {
@@ -640,42 +651,18 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         return NSSize(width: ceil(width), height: ceil(height))
     }
 
-    private func resetYouTubeFallbackState() {
-        youtubeFallbackWorkItem?.cancel()
-        youtubeFallbackWorkItem = nil
-        reinjectLayoutWorkItem?.cancel()
-        reinjectLayoutWorkItem = nil
-        youtubeEmbedFallbackURL = nil
-        hasTriedYouTubeEmbedFallback = false
-    }
-
-    /// Builds the embed fallback URL if it couldn't be built earlier. The HTTP
-    /// server usually isn't ready yet when loadVideo runs (port still 0), so
-    /// callers that need the fallback URL retry here with the live port.
-    private func refreshYouTubeEmbedFallbackURLIfNeeded() {
-        guard currentSite == "youtube", youtubeEmbedFallbackURL == nil else { return }
-        youtubeEmbedFallbackURL = buildYouTubeEmbedFallbackURL(
-            pageURL: currentPageURL,
-            currentTime: currentVideoTime,
-            httpServerPort: httpServerPortProvider?() ?? 0
-        )
-    }
-
-    private func shouldUseYouTubeFullPagePrimary() -> Bool {
-        currentSite == "youtube"
-            && loadingStrategy == .fullPageInject
-            && youtubeEmbedFallbackURL != nil
-    }
-
     /// Mirrors the Chrome tab's `yt-player-*` localStorage (caption stickiness,
     /// quality, playback rate, volume) into this fresh WKWebView session BEFORE
     /// YouTube's code boots, so the floating player starts with the same player
     /// settings the user had in the browser tab.
-    private func installPlayerPrefsSeedScript() {
+    private func installPlayerScripts() {
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
-        guard currentSite == "youtube",
-              let raw = playerPrefs?["localStorage"] as? [String: Any] else { return }
+        guard currentSite == "youtube" else { return }
+        controller.addUserScript(WKUserScript(source: YouTubePlayback.script,
+                                              injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true))
+        guard let raw = playerPrefs?["localStorage"] as? [String: Any] else { return }
         let ls = raw.compactMapValues { $0 as? String }
         guard !ls.isEmpty,
               let data = try? JSONSerialization.data(withJSONObject: ls) else { return }
@@ -717,7 +704,7 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self = self, let prefs = self.playerPrefs else { return }
+            guard let self = self, self.prefsApplyDeadline == deadline, let prefs = self.playerPrefs else { return }
             var sync: [String: Any] = [
                 "rate": (prefs["playbackRate"] as? NSNumber)?.doubleValue ?? 1.0
             ]
@@ -730,7 +717,7 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
                 sync["audioId"] = audioId
             }
             self.runMediaTracksJS(["action": "sync", "prefs": sync]) { [weak self] result in
-                guard let self = self else { return }
+                guard let self = self, self.prefsApplyDeadline == deadline else { return }
                 let status = result as? String ?? "retry"
                 self.lastPrefsStatus = status
                 switch status {
@@ -771,39 +758,46 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
                 return
             }
             if let ok = result as? Bool, !ok {
-                self?.injectVideoMaximize(site: self?.currentSite ?? "generic",
-                                          currentTime: self?.currentVideoTime ?? 0)
+                self?.injectVideoMaximize(currentTime: self?.currentVideoTime ?? 0)
             }
         }
     }
 
-    private func scheduleYouTubeEmbedFallbackCheck(after delay: TimeInterval) {
-        guard shouldUseYouTubeFullPagePrimary() else { return }
-        youtubeFallbackWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self,
-                  self.shouldUseYouTubeFullPagePrimary(),
-                  !self.hasInjectedJS else { return }
-            _ = self.startYouTubeEmbedFallback(reason: "inject-timeout")
+    // Prefer another watch-page attempt to an iframe. Embedding can be
+    // unavailable even when the same video plays on its own watch page.
+    @discardableResult
+    private func retryYouTubeWatch(reason: String) -> Bool {
+        guard !watchRetried || loadingStrategy == .youtubeEmbed,
+              let url = YouTubePlayback.watchURL(currentPageURL, at: 0) else { return false }
+        if loadingStrategy == .youtubeEmbed {
+            embedFailed = true
+            installPlayerScripts()
         }
-        youtubeFallbackWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        watchRetried = true
+        loadingStrategy = .fullPageInject
+        playbackGeneration += 1
+        polling = false
+        hasWatchVideo = false
+        prefsApplyDeadline = nil
+        lastProgress = playbackClock()
+        webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        NSLog("[FloatVideo] Retrying watch page (\(reason)), resume at \(Int(currentVideoTime))s")
+        return true
     }
 
     @discardableResult
     private func startYouTubeEmbedFallback(reason: String) -> Bool {
-        guard !hasTriedYouTubeEmbedFallback,
-              let fallbackURL = youtubeEmbedFallbackURL else {
-            return false
-        }
-
-        hasTriedYouTubeEmbedFallback = true
-        youtubeFallbackWorkItem?.cancel()
-        youtubeFallbackWorkItem = nil
+        guard isYouTubeWatch, !embedFailed, let url = buildYouTubeEmbedFallbackURL(
+            pageURL: currentPageURL, currentTime: currentVideoTime,
+            httpServerPort: httpServerPortProvider?() ?? 0
+        ) else { return false }
         loadingStrategy = .youtubeEmbed
-        hasInjectedJS = false
-        webView.load(URLRequest(url: fallbackURL))
-        NSLog("[FloatVideo] Switching YouTube to embed fallback (\(reason)): \(fallbackURL.absoluteString)")
+        playbackGeneration += 1
+        polling = false
+        prefsApplyDeadline = nil
+        webView.configuration.userContentController.removeAllUserScripts()
+        webView.load(URLRequest(url: url))
+        NSLog("[FloatVideo] YouTube embed fallback (\(reason)) at \(Int(currentVideoTime))s")
         return true
     }
 
@@ -812,44 +806,42 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         NSLog("[FloatVideo] Page loaded (strategy: \(loadingStrategy), site: \(currentSite)), webView: \(webView.frame), container: \(self.contentView?.frame ?? .zero)")
 
-        if loadingStrategy == .fullPageInject {
-            // Full page load + JS inject: delay removing overlay after injection to let DOM operations complete
+        if isYouTubeWatch {
+            // The user script runs on every new document, even if a slow
+            // subresource delays didFinish. The poll dismisses the overlay.
+            scheduleApplyPlayerPrefs()
+        } else if loadingStrategy == .fullPageInject {
             guard !hasInjectedJS else { return }
-            refreshYouTubeEmbedFallbackURLIfNeeded()
-            injectVideoMaximize(site: currentSite, currentTime: currentVideoTime)
-            // Auto-skip YouTube ads. Idempotent in-page guard (installs a single
-            // interval); safe to call alongside the injection retries below.
-            // Deliberately NOT gated on shouldUseYouTubeFullPagePrimary(): the
-            // guard has no dependency on the embed fallback URL.
-            if currentSite == "youtube" {
-                injectAdSkip()
-                scheduleApplyPlayerPrefs()
-            }
+            injectVideoMaximize(currentTime: currentVideoTime)
             for delay in [1.5, 3.0, 5.0] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     guard let self = self, !self.hasInjectedJS else { return }
-                    self.injectVideoMaximize(site: self.currentSite,
-                                             currentTime: self.currentVideoTime)
+                    self.injectVideoMaximize(currentTime: self.currentVideoTime)
                 }
             }
-            if shouldUseYouTubeFullPagePrimary() {
-                scheduleYouTubeEmbedFallbackCheck(after: 5.5)
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    guard let self = self, self.loadingStrategy == .fullPageInject else { return }
-                    self.hideLoadingOverlay()
-                }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.hideLoadingOverlay()
             }
+        } else if loadingStrategy == .youtubeEmbed && loadingOverlay == nil {
+            // A mid-stream fallback has no loading overlay to start playback.
+            if wantsPlayback { triggerPlayback() }
         } else {
-            // Other strategies (direct video, YouTube embed, site embed) have built-in autoplay, remove overlay directly
             hideLoadingOverlay()
+        }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        polling = false
+        if !startYouTubeEmbedFallback(reason: "web-process-terminated") {
+            hasInjectedJS = false
+            webView.reload()
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         NSLog("[FloatVideo] Page load failed: \(error)")
-        refreshYouTubeEmbedFallbackURLIfNeeded()
-        if shouldUseYouTubeFullPagePrimary() && startYouTubeEmbedFallback(reason: "didFail") {
+        guard (error as NSError).code != NSURLErrorCancelled else { return }
+        if startYouTubeEmbedFallback(reason: "didFail") {
             return
         }
         hideLoadingOverlay()
@@ -857,8 +849,8 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         NSLog("[FloatVideo] Provisional page load failed: \(error)")
-        refreshYouTubeEmbedFallbackURLIfNeeded()
-        if shouldUseYouTubeFullPagePrimary() && startYouTubeEmbedFallback(reason: "didFailProvisional") {
+        guard (error as NSError).code != NSURLErrorCancelled else { return }
+        if startYouTubeEmbedFallback(reason: "didFailProvisional") {
             return
         }
         hideLoadingOverlay()
@@ -922,11 +914,10 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         """
     }
 
-    private func injectVideoMaximize(site: String, currentTime: Double) {
+    private func injectVideoMaximize(currentTime: Double) {
         // Thorough JS injection: recursively traverse DOM tree, hide all elements not in the video's ancestor chain
         let js = """
         (function() {
-            const site = '\(site)';
             const initialTime = \(currentTime);
 
             function findMainVideo() {
@@ -958,47 +949,6 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
                     styleEl.id = styleId;
                     (document.head || document.documentElement).appendChild(styleEl);
                 }
-
-                const youtubeCss = site === 'youtube' ? `
-                    ytd-app, ytd-watch-flexy, #page-manager, #content, #columns, #primary,
-                    #primary-inner, #player, #player-container, #player-full-bleed-container,
-                    #full-bleed-container, #movie_player, .html5-video-player,
-                    .html5-video-container {
-                        margin: 0 !important;
-                        padding: 0 !important;
-                        background: #000 !important;
-                        transform: none !important;
-                        filter: none !important;
-                        transition: none !important;
-                        overflow: hidden !important;
-                    }
-                    #secondary, #masthead-container, #below, #related, #chat,
-                    .ytp-chrome-top, .ytp-chrome-bottom, .ytp-gradient-top,
-                    .ytp-gradient-bottom, .ytp-ce-element, .ytp-pause-overlay,
-                    .ytp-cards-teaser, .ytp-paid-content-overlay, [class*="ytp-ce-"] {
-                        display: none !important;
-                        visibility: hidden !important;
-                        opacity: 0 !important;
-                    }
-                    /* Caption overlay: sibling of the <video>, so it must be
-                       explicitly kept and painted ABOVE the fullscreen video
-                       (same z-index, later in DOM order => on top). Our layout
-                       forces the player to viewport size, so YouTube's own
-                       caption-window positioning stays valid. */
-                    .ytp-caption-window-container {
-                        display: block !important;
-                        visibility: visible !important;
-                        opacity: 1 !important;
-                        position: fixed !important;
-                        left: 0 !important;
-                        top: 0 !important;
-                        width: 100vw !important;
-                        height: 100vh !important;
-                        z-index: 2147483647 !important;
-                        pointer-events: none !important;
-                        background: transparent !important;
-                    }
-                ` : '';
 
                 styleEl.textContent = `
                     html, body {
@@ -1047,7 +997,6 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
                         background: #000 !important;
                         z-index: 2147483647 !important;
                     }
-                    ${youtubeCss}
                 `;
             }
 
@@ -1071,7 +1020,6 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
                     } else {
                         // Caption overlay DOM is a SIBLING of the <video>, not an
                         // ancestor — never hide it, or captions can't render.
-                        // The youtubeCss block overlays it above the video.
                         var cls = (typeof child.className === 'string') ? child.className : '';
                         if (cls.indexOf('ytp-caption-window-container') >= 0 ||
                             cls.indexOf('caption-window') >= 0) {
@@ -1113,17 +1061,6 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
 
                     hideNonAncestors(document.body, ancestors, mainVideo);
 
-                    if (site === 'youtube') {
-                        ancestors.forEach(el => {
-                            if (el !== mainVideo) {
-                                el.style.setProperty('transform', 'none', 'important');
-                                el.style.setProperty('filter', 'none', 'important');
-                                el.style.setProperty('transition', 'none', 'important');
-                                el.style.setProperty('background', '#000', 'important');
-                            }
-                        });
-                    }
-
                     mainVideo.classList.add('__floatvideo-main-video');
                     mainVideo.style.setProperty('position', 'fixed', 'important');
                     mainVideo.style.setProperty('inset', '0', 'important');
@@ -1147,7 +1084,7 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
                     }
 
                     mainVideo.play().catch(() => {});
-                    mainVideo.controls = site === 'youtube' ? false : true;
+                    mainVideo.controls = true;
                     window.__floatVideoMainVideo = mainVideo;
                     return true;
                 } finally {
@@ -1185,238 +1122,6 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
                 NSLog("[FloatVideo] JS injection error: \(err)")
             } else if let found = result as? Bool, found {
                 self?.hasInjectedJS = true
-                self?.youtubeFallbackWorkItem?.cancel()
-                self?.youtubeFallbackWorkItem = nil
-                if self?.shouldUseYouTubeFullPagePrimary() == true {
-                    self?.hideLoadingOverlay()
-                }
-            }
-        }
-    }
-
-    /// Installs a self-contained, idempotent in-page guard that auto-clicks
-    /// YouTube's "Skip Ad" button the instant it becomes available.
-    ///
-    /// Why this is needed: the full-page isolation injection (`injectVideoMaximize`)
-    /// hides every element that isn't an ancestor of the <video>, which includes
-    /// YouTube's ad container and the Skip button it creates ~15s into an ad. The
-    /// button still exists in the DOM, so `HTMLElement.click()` fires its handler
-    /// even while it is `display:none` — no CSS/z-index/layout changes required.
-    ///
-    /// Limitation: this only reaches the same-origin YouTube watch page loaded via
-    /// the `.fullPageInject` primary path. The cross-origin IFrame-API fallback
-    /// (LocalHTTPServer) hosts YouTube in an <iframe> whose ad DOM is unreachable,
-    /// so auto-skip does not apply there.
-    private func injectAdSkip() {
-        let js = """
-        (function() {
-            if (window.__floatVideoAdSkipInstalled) return 'already';
-            window.__floatVideoAdSkipInstalled = true;
-            window.__floatVideoAdSkipCount = window.__floatVideoAdSkipCount || 0;
-            window.__floatVideoAdFFCount = window.__floatVideoAdFFCount || 0;
-
-            // Covers old + modern YouTube ad-skip markup.
-            var SKIP_SELECTORS = [
-                '.ytp-ad-skip-button-modern',
-                '.ytp-ad-skip-button',
-                '.ytp-skip-ad-button',
-                '.ytp-skip-ad button',
-                '.ytp-ad-skip-button-slot button',
-                '.ytp-ad-skip-button-container button'
-            ];
-
-            function findSkipButton() {
-                for (var i = 0; i < SKIP_SELECTORS.length; i++) {
-                    var el = document.querySelector(SKIP_SELECTORS[i]);
-                    if (!el) continue;
-                    // Only click a genuinely enabled skip control. YouTube only
-                    // inserts the real button once skipping is allowed, but guard
-                    // against disabled/aria-disabled states just in case.
-                    if (el.disabled) continue;
-                    if (el.getAttribute('aria-disabled') === 'true') continue;
-                    return el;
-                }
-                return null;
-            }
-
-            // --- Trusted-click support -----------------------------------
-            // YouTube now ignores untrusted (JS-synthesized) clicks on the
-            // skip button, so the actual press is performed by the native app
-            // as a real mouse event. To make that possible the button must be
-            // renderable and hit-testable: reveal its ancestor chain (siblings
-            // stay hidden — they carry their own inline display:none), keep
-            // the button itself at 2% opacity so nothing is visible over the
-            // video, then publish its center point for the Swift side, which
-            // consumes it via the state poll and posts real mouse events.
-            var revealed = [];
-
-            function prepareForTrustedClick(btn) {
-                try {
-                    var node = btn;
-                    while (node && node !== document.body) {
-                        // The chain shared with the <video> is already visible
-                        // and must keep receiving pointer events — skip it.
-                        if (node.classList && node.classList.contains('__floatvideo-ancestor')) {
-                            node = node.parentElement;
-                            continue;
-                        }
-                        node.style.setProperty('display', 'block', 'important');
-                        node.style.setProperty('visibility', 'visible', 'important');
-                        if (node === btn) {
-                            node.style.setProperty('opacity', '0.02', 'important');
-                            node.style.setProperty('pointer-events', 'auto', 'important');
-                            node.style.setProperty('position', 'relative', 'important');
-                            node.style.setProperty('z-index', '2147483647', 'important');
-                        } else {
-                            node.style.setProperty('pointer-events', 'none', 'important');
-                        }
-                        if (revealed.indexOf(node) < 0) revealed.push(node);
-                        node = node.parentElement;
-                    }
-                    var r = btn.getBoundingClientRect();
-                    if (!r || r.width < 2 || r.height < 2) return null;
-                    var x = r.left + r.width / 2;
-                    var y = r.top + r.height / 2;
-                    if (x < 1 || y < 1 || x > window.innerWidth - 1 || y > window.innerHeight - 1) return null;
-                    return { x: x, y: y };
-                } catch (e) { return null; }
-            }
-
-            function restoreRevealed() {
-                while (revealed.length) {
-                    var n = revealed.pop();
-                    try {
-                        n.style.setProperty('display', 'none', 'important');
-                        n.style.removeProperty('pointer-events');
-                        n.style.removeProperty('z-index');
-                    } catch (e) {}
-                }
-                window.__floatVideoPendingTrustedClick = null;
-            }
-
-            // Per-ad-break state machine. Clicking Skip too early (before a real
-            // user ever could, ~5s) makes YouTube's ad server treat the ad as
-            // improperly delivered and RE-SERVE it — observed as the same break
-            // looping 6-7 ads of 1-2s each. Strategy: instance 1 in a break keeps
-            // the instant skip (most ads tolerate it); each detected re-serve
-            // backs the next click off progressively past human timing.
-            var lastAdT = 0;          // ad video currentTime last tick
-            var instanceCount = 0;    // ad instances in the current logical break
-            var clicks = 0;           // clicks for the current instance (max 3)
-            var lastClickAt = 0;
-            var ffDone = false;
-            var coolOffUntil = 0;     // break-level circuit breaker
-            var lastCoolInstance = 0; // instance that last triggered a cool-off
-            var adGoneTicks = 0;      // consecutive ticks with no ad showing
-
-            function resetInstance() {
-                clicks = 0;
-                lastClickAt = 0;
-                ffDone = false;
-            }
-
-            window.__floatVideoAdSkipTimer = setInterval(function() {
-                var player = document.querySelector('#movie_player, .html5-video-player');
-                var adShowing = !!(player && (player.classList.contains('ad-showing') ||
-                                              player.classList.contains('ad-interrupting')));
-                if (!adShowing) {
-                    restoreRevealed();
-                    // Between re-serves YouTube drops out of ad state for a few
-                    // hundred ms (observed in logs), so only treat the break as
-                    // over after 3s without an ad. Real content stretches are
-                    // minutes long; a re-serve gap never is.
-                    if (++adGoneTicks >= 6 && instanceCount > 0) {
-                        instanceCount = 0;
-                        lastAdT = 0;
-                        coolOffUntil = 0;
-                        lastCoolInstance = 0;
-                        resetInstance();
-                    }
-                    return;
-                }
-                var gapTicks = adGoneTicks;
-                adGoneTicks = 0;
-
-                var v = player.querySelector('video') || document.querySelector('video');
-                if (!v) return;
-
-                // New ad instance: break just started, ad state came back after
-                // a short gap (re-serve), or the ad video's clock jumped
-                // backwards (pod advance within continuous ad state).
-                if (instanceCount === 0 || gapTicks > 0 || v.currentTime < lastAdT - 1.0) {
-                    restoreRevealed();
-                    instanceCount++;
-                    resetInstance();
-                }
-                lastAdT = v.currentTime;
-
-                var now = Date.now();
-                if (now < coolOffUntil) return;
-                if (instanceCount >= 5 && instanceCount > lastCoolInstance) {
-                    // Pathological re-serve loop: pause once per new instance and
-                    // let the ad play legitimately for a while before retrying,
-                    // instead of locking out (or hammering) for the whole break.
-                    lastCoolInstance = instanceCount;
-                    coolOffUntil = now + 20000;
-                    return;
-                }
-
-                // Instance 1: click immediately. Re-served instances: wait 5.2s,
-                // 9.2s, 13.2s into the ad — walks past longer skip-offsets
-                // (e.g. 15s campaigns) instead of re-triggering the loop.
-                var minAdTime = (instanceCount === 1)
-                    ? 0
-                    : Math.min(5.2 + 4.0 * (instanceCount - 2), 30);
-                if (v.currentTime < minAdTime) return;
-
-                var btn = findSkipButton();
-                if (!btn) return; // unskippable or button not yet inserted
-
-                if (clicks < 3) {
-                    if (now - lastClickAt < 2000) return;
-                    // Free first shot: some player builds expose an internal
-                    // skipAd(); harmless no-op elsewhere.
-                    try { if (typeof player.skipAd === 'function') player.skipAd(); } catch (e) {}
-                    var pt = prepareForTrustedClick(btn);
-                    if (pt) {
-                        // Native side consumes this via the state poll and posts
-                        // a real (trusted) mouse click at these page coordinates.
-                        window.__floatVideoPendingTrustedClick = { x: pt.x, y: pt.y, ts: now };
-                    } else {
-                        // Could not obtain a hit-testable rect — fall back to the
-                        // untrusted click (better than nothing).
-                        btn.click();
-                    }
-                    lastClickAt = now;
-                    if (++clicks === 1) window.__floatVideoAdSkipCount++;
-                } else if (!ffDone && now - lastClickAt >= 2000) {
-                    // 3 clicks ignored. Only for SKIPPABLE ads (button present):
-                    // jump to just before the end and let 'ended' fire naturally,
-                    // which the ad pipeline credits as a completion far more
-                    // reliably than a hard seek to duration (fewer re-serves).
-                    // Main content is never touched (adShowing gate).
-                    if (isFinite(v.duration) && v.duration > 0.5) {
-                        restoreRevealed();
-                        v.currentTime = Math.max(0, v.duration - 0.15);
-                        window.__floatVideoAdFFCount++;
-                        ffDone = true;
-                    }
-                }
-            }, 500);
-
-            return 'installed';
-        })();
-        """
-        webView.evaluateJavaScript(js) { [weak self] result, err in
-            if let err = err {
-                NSLog("[FloatVideo] Ad-skip guard injection error: \(err)")
-            } else {
-                self?.hasInjectedAdSkip = true
-                // Only log fresh installs; the poll-driven self-heal re-invokes
-                // this until the flag is visible, which would otherwise spam.
-                if (result as? String) == "installed" {
-                    NSLog("[FloatVideo] Ad-skip guard installed")
-                }
             }
         }
     }
@@ -1431,11 +1136,9 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
               pageX <= Double(bounds.width) - 1,
               pageY <= Double(bounds.height) - 1 else { return }
 
-        // Page Y grows downward; AppKit view coordinates grow upward.
-        let viewPoint = NSPoint(x: pageX, y: bounds.height - CGFloat(pageY))
+        let viewPoint = NSPoint(x: pageX, y: webView.isFlipped ? pageY : bounds.height - pageY)
 
-        // Never click through our own overlay UI; the guard retries in <=2s,
-        // by which time the hover bars are usually hidden again.
+        // Never click through our own overlay UI.
         if let container = webView.superview {
             let containerPoint = webView.convert(viewPoint, to: container)
             if titleBarView.alphaValue > 0.01, titleBarView.frame.contains(containerPoint) { return }
@@ -1470,8 +1173,10 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         // Start cursor-position polling for reliable auto-hide (event-based
         // approaches fail on non-activating panels and under WKWebView).
         startCursorPolling()
-        // Safety: hide loading overlay after 8s regardless
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+        // Keep the spinner through the watch-page startup timeout. A slow
+        // document without a decoded frame would otherwise look like a black video.
+        let overlayLimit: TimeInterval = isYouTubeWatch ? 25 : 8
+        DispatchQueue.main.asyncAfter(deadline: .now() + overlayLimit) { [weak self] in
             self?.hideLoadingOverlay()
         }
     }
@@ -1509,17 +1214,18 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
 
     private func hideLoadingOverlay() {
         guard let overlay = loadingOverlay else { return }
-        // Resume media playback and trigger autoplay
-        webView.setAllMediaPlaybackSuspended(false) { [weak self] in
-            self?.triggerPlayback()
+        loadingOverlay = nil
+        if !isYouTubeWatch {
+            webView.setAllMediaPlaybackSuspended(false) { [weak self] in
+                self?.triggerPlayback()
+            }
         }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.3
             overlay.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
-            self?.loadingOverlay?.removeFromSuperview()
-            self?.loadingOverlay = nil
-            self?.startUpdateTimer()
+            overlay.removeFromSuperview()
+            if self?.updateTimer == nil { self?.startUpdateTimer() }
             // After loading completes, hide title bar if mouse is not inside the window
             if !(self?.isHovering ?? false) {
                 NSAnimationContext.runAnimationGroup({ context in
@@ -1556,14 +1262,14 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         webView.evaluateJavaScript(js, completionHandler: nil)
         // Delayed retry (YouTube iframe may not be ready yet)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+            guard let self = self, !self.isYouTubeWatch, self.wantsPlayback else { return }
+            self.webView.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
     @objc func closeWindow() {
         cursorPollTimer?.invalidate()
         cursorPollTimer = nil
-        resetYouTubeFallbackState()
         reinjectLayoutWorkItem?.cancel()
         reinjectLayoutWorkItem = nil
         stopUpdateTimer()
@@ -1639,8 +1345,12 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         }
     }
 
+    private var videoExpression: String {
+        isYouTubeWatch ? "window.__floatYT?.video()" : "document.querySelector('video')"
+    }
+
     private func videoJS(_ directJS: String, youtubeCmd: String? = nil) {
-        var js = "var v = document.querySelector('video'); if(v) { \(directJS) }"
+        var js = "var v = \(videoExpression); if(v) { \(directJS) }"
         if let cmd = youtubeCmd {
             js += " else if(window.playerCommand) { \(cmd) }"
         }
@@ -1648,7 +1358,19 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
     }
 
     @objc func togglePlayPause() {
-        if isPlaying {
+        let wasTryingToPlay = wantsPlayback
+        wantsPlayback = !isPlaying
+        if isYouTubeWatch {
+            if wantsPlayback && !wasTryingToPlay { lastProgress = playbackClock() }
+            // A buffering video needs Play, not a switch to an iframe.
+            // If the player is missing, retry the watch page itself once.
+            if wantsPlayback && !webView.isLoading && playbackClock() - lastProgress >= 5 &&
+                (!hasWatchVideo || embedFailed) {
+                if embedFailed { watchRetried = false }
+                retryYouTubeWatch(reason: "manual-resume")
+            }
+            webView.evaluateJavaScript("window.__floatYT?.command(\(wantsPlayback))", completionHandler: nil)
+        } else if isPlaying {
             videoJS("v.pause()", youtubeCmd: "playerCommand('pause')")
         } else {
             videoJS("v.play().catch(()=>{})", youtubeCmd: "playerCommand('play')")
@@ -1658,7 +1380,7 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
     }
 
     @objc func skipForward() {
-        videoJS("v.currentTime += 10",
+        videoJS(isYouTubeWatch ? "window.__floatYT.userSeek(v.currentTime + 10)" : "v.currentTime += 10",
                 youtubeCmd: "playerCommand('seek', (window.getPlayerState()?.ct||0)+10)")
     }
 
@@ -1687,8 +1409,12 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
 
     private func seekTo(percent: Double) {
         let js = """
-        var v = document.querySelector('video');
-        if (v && v.duration) { v.currentTime = v.duration * \(percent); }
+        var v = \(videoExpression);
+        if (v && v.duration) {
+            const target = v.duration * \(percent);
+            if (window.__floatYT) window.__floatYT.userSeek(target);
+            else v.currentTime = target;
+        }
         else if (window.getPlayerState && window.playerCommand) {
             var s = window.getPlayerState();
             if (s) playerCommand('seek', s.dur * \(percent));
@@ -1713,7 +1439,7 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
     (function(req) {
         var p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
         var yt = !!(p && typeof p.getAvailableAudioTracks === 'function' && typeof p.getOption === 'function');
-        var video = window.__floatVideoMainVideo || document.querySelector('video');
+        var video = window.__floatYT?.video() || window.__floatVideoMainVideo || document.querySelector('video');
 
         function inAd() {
             return !!(p && p.classList && (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting')));
@@ -1941,6 +1667,8 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
             // now would misfire. Report distinctly so the native side keeps
             // waiting without burning the deadline.
             if (inAd()) { window.__floatVideoSyncStable = 0; return 'ad'; }
+            // Switching audio can discard the segment that is being fetched.
+            if (window.__floatYT?.restoring || video?.seeking) return 'retry';
             var s = req.prefs || {};
             if (s.rate > 0 && s.rate !== 1 && typeof p.setPlaybackRate === 'function') {
                 try { p.setPlaybackRate(s.rate); } catch (e) {}
@@ -2178,69 +1906,72 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
     }
 
     private func pollVideoState() {
-        let js = """
-        (function() {
-            var v = document.querySelector('video');
-            if (v) {
-                // Consume any pending trusted-click request atomically with the
-                // current ad state so the native side never fires a stale click
-                // after the ad has already ended.
-                var tc = window.__floatVideoPendingTrustedClick || null;
-                window.__floatVideoPendingTrustedClick = null;
-                var mp = document.querySelector('#movie_player, .html5-video-player');
-                var ads = !!(mp && (mp.classList.contains('ad-showing') ||
-                                    mp.classList.contains('ad-interrupting')));
-                return { ct: v.currentTime, dur: v.duration, vol: v.volume, muted: v.muted, paused: v.paused,
-                         skips: window.__floatVideoAdSkipCount || 0,
-                         ff: window.__floatVideoAdFFCount || 0,
-                         adSkipInstalled: !!window.__floatVideoAdSkipInstalled,
-                         tc: tc, ads: ads };
-            }
-            if (window.getPlayerState) return window.getPlayerState();
-            return null;
-        })()
-        """
+        // Start counting at navigation, not didFinish. A <video> placeholder,
+        // stalled player or hung navigation must not suppress the fallback.
+        let now = playbackClock()
+        if isYouTubeWatch && wantsPlayback && now - lastProgress >= 20 {
+            if retryYouTubeWatch(reason: "no-playback-progress") ||
+                startYouTubeEmbedFallback(reason: "no-playback-progress") { return }
+        }
+        guard !polling else { return }
+        polling = true
+        let generation = playbackGeneration
+        let playIntent = wantsPlayback
+        let js = isYouTubeWatch
+            ? "window.__floatYT?.poll(\(currentVideoTime), \(wantsPlayback))"
+            : """
+            (function() {
+                var v = document.querySelector('video');
+                if (v) return { ct: v.currentTime, dur: v.duration, vol: v.volume,
+                                muted: v.muted, paused: v.paused };
+                if (window.getPlayerState) return window.getPlayerState();
+                return null;
+            })()
+            """
         webView.evaluateJavaScript(js) { [weak self] result, _ in
-            guard let self = self, let dict = result as? [String: Any] else { return }
+            guard let self = self, self.playbackGeneration == generation else { return }
+            self.polling = false
+            guard playIntent == self.wantsPlayback else { return }
+            if self.isYouTubeWatch { self.hasWatchVideo = result is [String: Any] }
+            guard let dict = result as? [String: Any] else {
+                if self.isYouTubeWatch && now - self.lastProgress >= 5 {
+                    self.isPlaying = false
+                    self.setButtonSymbol(self.playPauseButton, "play.fill")
+                }
+                return
+            }
+            if self.loadingStrategy == .youtubeEmbed, let code = dict["embedError"] as? Int {
+                self.retryYouTubeWatch(reason: "iframe-error-\(code)")
+                return
+            }
+            if self.isYouTubeWatch {
+                if let status = dict["status"] as? String, status != self.lastWatchStatus {
+                    self.lastWatchStatus = status
+                    NSLog("[FloatVideo] Watch state \(status), content position \(Int(self.currentVideoTime))s")
+                }
+                if let playing = dict["userPlay"] as? Bool {
+                    self.wantsPlayback = playing
+                    self.lastProgress = now
+                }
+                if dict["ready"] as? Bool == true { self.hideLoadingOverlay() }
+                if dict["progressing"] as? Bool == true || dict["ended"] as? Bool == true {
+                    self.lastProgress = now
+                }
+                if let checkpoint = dict["checkpoint"] as? Double, checkpoint.isFinite {
+                    self.currentVideoTime = checkpoint
+                }
+                if let tc = dict["tc"] as? [String: Any], self.wantsPlayback,
+                   dict["ads"] as? Bool == true, self.loadingOverlay == nil,
+                   self.playbackClock() - now < 0.4,
+                   let px = tc["x"] as? Double, let py = tc["y"] as? Double {
+                    self.performTrustedClick(pageX: px, pageY: py)
+                }
+            }
             let ct = dict["ct"] as? Double ?? 0
             let dur = dict["dur"] as? Double ?? 0
             let vol = dict["vol"] as? Double ?? 1
             let muted = dict["muted"] as? Bool ?? false
             let paused = dict["paused"] as? Bool ?? true
-
-            // Diagnostics: log whenever the in-page ad-skip guard has clicked Skip
-            // since the last poll (the guard runs in-page, so surface it natively).
-            let skips = (dict["skips"] as? NSNumber)?.intValue ?? 0
-            if skips > self.lastAdSkipCount {
-                NSLog("[FloatVideo] Auto-skipped ad (total \(skips))")
-                self.lastAdSkipCount = skips
-            }
-            let ff = (dict["ff"] as? NSNumber)?.intValue ?? 0
-            if ff > self.lastAdFFCount {
-                NSLog("[FloatVideo] Fast-forwarded stuck ad (total \(ff))")
-                self.lastAdFFCount = ff
-            }
-
-            // Self-healing: a full in-page navigation (autoplay-next, reload)
-            // wipes the JS world while Swift-side state blocks re-injection in
-            // didFinish. Re-install the ad-skip guard whenever the page reports
-            // it missing. Same philosophy as the mute-intent reconciliation below.
-            let adSkipInstalled = dict["adSkipInstalled"] as? Bool ?? true
-            if !adSkipInstalled, self.currentSite == "youtube",
-               self.loadingStrategy == .fullPageInject {
-                self.injectAdSkip()
-            }
-
-            // Trusted click: the in-page guard published the skip button's
-            // center; press it with a real mouse event. Only honor requests
-            // whose same-poll snapshot still shows an ad, so a click can never
-            // land on content after the ad ended between guard tick and poll.
-            if let tc = dict["tc"] as? [String: Any],
-               (dict["ads"] as? Bool) == true,
-               let px = (tc["x"] as? NSNumber)?.doubleValue,
-               let py = (tc["y"] as? NSNumber)?.doubleValue {
-                self.performTrustedClick(pageX: px, pageY: py)
-            }
 
             // Update progress bar
             if dur > 0 {
@@ -2250,8 +1981,9 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
             // Update time label
             self.timeLabel.stringValue = "\(self.formatTime(ct)) / \(self.formatTime(dur))"
             // Sync play state (observed)
-            self.isPlaying = !paused
-            self.setButtonSymbol(self.playPauseButton, paused ? "play.fill" : "pause.fill")
+            let stalled = self.isYouTubeWatch && now - self.lastProgress >= 5
+            self.isPlaying = !paused && !stalled && (!self.isYouTubeWatch || self.wantsPlayback)
+            self.setButtonSymbol(self.playPauseButton, self.isPlaying ? "pause.fill" : "play.fill")
 
             // Mute/volume: UI reflects user INTENT, not the observed state.
             // If observed drifts from intent (YouTube re-mutes after an ad, audio

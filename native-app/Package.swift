@@ -10,6 +10,11 @@ let package = Package(
         .executableTarget(
             name: "FloatVideo",
             path: "Sources"
+        ),
+        .testTarget(
+            name: "FloatVideoTests",
+            dependencies: ["FloatVideo"],
+            path: "Tests"
         )
     ]
 )

@@ -247,11 +247,15 @@ class LocalHTTPServer {
                     events: {
                         'onReady': function() {
                             window.fitYouTubePlayer();
+                        },
+                        'onError': function(event) {
+                            window.embedError = event.data;
                         }
                     }
                 });
             }
             window.getPlayerState = function() {
+                if (window.embedError != null) return { embedError: window.embedError };
                 if (!window.player || !window.player.getCurrentTime) return null;
                 try {
                     return {
