@@ -7,6 +7,9 @@ import QuartzCore
 private class LoadingOverlayView: NSView {
     var spinnerLayer: CALayer?
 
+    // Never intercept a skip click or a user pause during a transition.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
     override func layout() {
         super.layout()
         guard let spinner = spinnerLayer else { return }
@@ -63,13 +66,13 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
     private var currentVideoTime: Double = 0
     private var hasInjectedJS = false
     private var wantsPlayback = true
-    private var lastProgress: TimeInterval = 0
+    private var recovery = WatchRecovery()
+    private var pendingSeek: Double?
+    private var recoveryExhausted = false
     private let playbackClock: () -> TimeInterval
     private var polling = false
-    private var watchRetried = false
     private var embedFailed = false
     private var hasWatchVideo = false
-    private var lastWatchStatus = ""
     private var playbackGeneration = 0
     private var isYouTubeWatch: Bool { currentSite == "youtube" && loadingStrategy == .fullPageInject }
     private var isPostingSyntheticClick = false
@@ -82,6 +85,7 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
     // loadVideo would permanently disable the YouTube embed fallback.
     private var httpServerPortProvider: (() -> UInt16)?
     private var loadingOverlay: NSView?
+    private var recoveryOverlay: LoadingOverlayView?
     private var reinjectLayoutWorkItem: DispatchWorkItem?
 
     private enum LoadingStrategy {
@@ -255,42 +259,7 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         container.addSubview(webView)
 
         // Loading overlay (covers webView during loading)
-        let overlay = LoadingOverlayView(frame: webFrame)
-        overlay.wantsLayer = true
-        overlay.layer?.backgroundColor = NSColor.black.cgColor
-        overlay.autoresizingMask = [.width, .height]
-
-        let spinnerSize: CGFloat = 36.0
-        let spinnerContainer = CALayer()
-        spinnerContainer.bounds = CGRect(x: 0, y: 0, width: spinnerSize, height: spinnerSize)
-        spinnerContainer.position = CGPoint(x: webFrame.width / 2, y: webFrame.height / 2)
-
-        let arcPath = CGMutablePath()
-        arcPath.addArc(
-            center: CGPoint(x: spinnerSize / 2, y: spinnerSize / 2),
-            radius: spinnerSize / 2 - 2,
-            startAngle: 0,
-            endAngle: .pi * 1.5,
-            clockwise: false
-        )
-        let arcLayer = CAShapeLayer()
-        arcLayer.frame = spinnerContainer.bounds
-        arcLayer.path = arcPath
-        arcLayer.strokeColor = NSColor(white: 0.5, alpha: 0.8).cgColor
-        arcLayer.fillColor = nil
-        arcLayer.lineWidth = 2.5
-        arcLayer.lineCap = .round
-        spinnerContainer.addSublayer(arcLayer)
-
-        let rotation = CABasicAnimation(keyPath: "transform.rotation.z")
-        rotation.fromValue = 0
-        rotation.toValue = 2 * Double.pi
-        rotation.duration = 1.0
-        rotation.repeatCount = .infinity
-        spinnerContainer.add(rotation, forKey: "spin")
-
-        overlay.layer?.addSublayer(spinnerContainer)
-        overlay.spinnerLayer = spinnerContainer
+        let overlay = makeLoadingOverlay(frame: webFrame)
         container.addSubview(overlay)
         self.loadingOverlay = overlay
 
@@ -467,7 +436,9 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         // Save parameters for NavigationDelegate use
         self.currentSite = site
         self.currentVideoTime = currentTime
-        watchRetried = false
+        recovery = WatchRecovery()
+        pendingSeek = nil
+        recoveryExhausted = false
         embedFailed = false
         hasWatchVideo = false
         self.currentPageURL = url
@@ -517,7 +488,7 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
             if !url.isEmpty, let pageURL = YouTubePlayback.watchURL(url, at: currentTime) ?? URL(string: url) {
                 let loadPage = { [weak self] in
                     guard let self = self, self.isYouTubeWatch else { return }
-                    self.lastProgress = self.playbackClock()
+                    self.recovery.navigated(at: self.playbackClock())
                     self.startUpdateTimer()
                     self.webView.load(URLRequest(url: pageURL))
                     NSLog("[FloatVideo] Loading YouTube watch page at \(Int(currentTime))s")
@@ -763,34 +734,53 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         }
     }
 
-    // Prefer another watch-page attempt to an iframe. Embedding can be
-    // unavailable even when the same video plays on its own watch page.
+    // Once this watch page has played content, stay on it. Reopening at the
+    // checkpoint avoids a second long seek through a pre-roll. Try a clean
+    // watch URL once if the timestamped request also stalls.
     @discardableResult
-    private func retryYouTubeWatch(reason: String) -> Bool {
-        guard !watchRetried || loadingStrategy == .youtubeEmbed,
-              let url = YouTubePlayback.watchURL(currentPageURL, at: 0) else { return false }
-        if loadingStrategy == .youtubeEmbed {
+    private func retryYouTubeWatch(reason: String, manual: Bool = false) -> Bool {
+        let returningFromEmbed = loadingStrategy == .youtubeEmbed
+        let limit = recovery.playedContent ? 2 : 1
+        let target = pendingSeek ?? currentVideoTime
+        let useTimestamp = recovery.playedContent && (manual || recovery.retries == 0)
+        guard manual || returningFromEmbed || recovery.retries < limit,
+              let url = YouTubePlayback.watchURL(currentPageURL, at: useTimestamp ? target : 0)
+        else { return false }
+        if returningFromEmbed {
             embedFailed = true
             installPlayerScripts()
         }
-        watchRetried = true
         loadingStrategy = .fullPageInject
         playbackGeneration += 1
         polling = false
         hasWatchVideo = false
         prefsApplyDeadline = nil
-        lastProgress = playbackClock()
+        recoveryExhausted = false
+        recovery.navigated(at: playbackClock(), retry: true)
+        showRecoverySpinner(wantsPlayback)
         webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
-        NSLog("[FloatVideo] Retrying watch page (\(reason)), resume at \(Int(currentVideoTime))s")
+        NSLog("[FloatVideo] Retrying watch page (\(reason)), resume at \(target)s, timestamp=\(useTimestamp)")
         return true
+    }
+
+    private func recoverPlayback(reason: String) {
+        guard wantsPlayback, !recoveryExhausted else { return }
+        if retryYouTubeWatch(reason: reason) || startYouTubeEmbedFallback(reason: reason) { return }
+        recoveryExhausted = true
+        showRecoverySpinner(false)
+        hideLoadingOverlay()
+        isPlaying = false
+        setButtonSymbol(playPauseButton, "play.fill")
+        NSLog("[FloatVideo] Automatic recovery exhausted (\(reason)), Play retries the watch page")
     }
 
     @discardableResult
     private func startYouTubeEmbedFallback(reason: String) -> Bool {
-        guard isYouTubeWatch, !embedFailed, let url = buildYouTubeEmbedFallbackURL(
+        guard isYouTubeWatch, !recovery.playedContent, !embedFailed, let url = buildYouTubeEmbedFallbackURL(
             pageURL: currentPageURL, currentTime: currentVideoTime,
             httpServerPort: httpServerPortProvider?() ?? 0
         ) else { return false }
+        showRecoverySpinner(false)
         loadingStrategy = .youtubeEmbed
         playbackGeneration += 1
         polling = false
@@ -832,7 +822,9 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         polling = false
-        if !startYouTubeEmbedFallback(reason: "web-process-terminated") {
+        if isYouTubeWatch && recovery.playedContent {
+            recoverPlayback(reason: "web-process-terminated")
+        } else if !startYouTubeEmbedFallback(reason: "web-process-terminated") {
             hasInjectedJS = false
             webView.reload()
         }
@@ -841,18 +833,22 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         NSLog("[FloatVideo] Page load failed: \(error)")
         guard (error as NSError).code != NSURLErrorCancelled else { return }
-        if startYouTubeEmbedFallback(reason: "didFail") {
+        if isYouTubeWatch && recovery.playedContent {
+            recoverPlayback(reason: "didFail")
             return
         }
+        if startYouTubeEmbedFallback(reason: "didFail") { return }
         hideLoadingOverlay()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         NSLog("[FloatVideo] Provisional page load failed: \(error)")
         guard (error as NSError).code != NSURLErrorCancelled else { return }
-        if startYouTubeEmbedFallback(reason: "didFailProvisional") {
+        if isYouTubeWatch && recovery.playedContent {
+            recoverPlayback(reason: "didFailProvisional")
             return
         }
+        if startYouTubeEmbedFallback(reason: "didFailProvisional") { return }
         hideLoadingOverlay()
     }
 
@@ -1212,6 +1208,59 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         }
     }
 
+    private func makeLoadingOverlay(frame webFrame: NSRect) -> LoadingOverlayView {
+        let overlay = LoadingOverlayView(frame: webFrame)
+        overlay.wantsLayer = true
+        overlay.layer?.backgroundColor = NSColor.black.cgColor
+        overlay.autoresizingMask = [.width, .height]
+
+        let spinnerSize: CGFloat = 36.0
+        let spinnerContainer = CALayer()
+        spinnerContainer.bounds = CGRect(x: 0, y: 0, width: spinnerSize, height: spinnerSize)
+        spinnerContainer.position = CGPoint(x: webFrame.width / 2, y: webFrame.height / 2)
+
+        let arcPath = CGMutablePath()
+        arcPath.addArc(
+            center: CGPoint(x: spinnerSize / 2, y: spinnerSize / 2),
+            radius: spinnerSize / 2 - 2,
+            startAngle: 0,
+            endAngle: .pi * 1.5,
+            clockwise: false
+        )
+        let arcLayer = CAShapeLayer()
+        arcLayer.frame = spinnerContainer.bounds
+        arcLayer.path = arcPath
+        arcLayer.strokeColor = NSColor(white: 0.5, alpha: 0.8).cgColor
+        arcLayer.fillColor = nil
+        arcLayer.lineWidth = 2.5
+        arcLayer.lineCap = .round
+        spinnerContainer.addSublayer(arcLayer)
+
+        let rotation = CABasicAnimation(keyPath: "transform.rotation.z")
+        rotation.fromValue = 0
+        rotation.toValue = 2 * Double.pi
+        rotation.duration = 1.0
+        rotation.repeatCount = .infinity
+        spinnerContainer.add(rotation, forKey: "spin")
+
+        overlay.layer?.addSublayer(spinnerContainer)
+        overlay.spinnerLayer = spinnerContainer
+        return overlay
+    }
+
+    private func showRecoverySpinner(_ visible: Bool) {
+        guard visible, loadingOverlay == nil else {
+            recoveryOverlay?.removeFromSuperview()
+            recoveryOverlay = nil
+            return
+        }
+        guard recoveryOverlay == nil, let container = webView.superview else { return }
+        let overlay = makeLoadingOverlay(frame: webView.frame)
+        overlay.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.35).cgColor
+        container.addSubview(overlay, positioned: .above, relativeTo: webView)
+        recoveryOverlay = overlay
+    }
+
     private func hideLoadingOverlay() {
         guard let overlay = loadingOverlay else { return }
         loadingOverlay = nil
@@ -1361,15 +1410,17 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         let wasTryingToPlay = wantsPlayback
         wantsPlayback = !isPlaying
         if isYouTubeWatch {
-            if wantsPlayback && !wasTryingToPlay { lastProgress = playbackClock() }
-            // A buffering video needs Play, not a switch to an iframe.
-            // If the player is missing, retry the watch page itself once.
-            if wantsPlayback && !webView.isLoading && playbackClock() - lastProgress >= 5 &&
-                (!hasWatchVideo || embedFailed) {
-                if embedFailed { watchRetried = false }
-                retryYouTubeWatch(reason: "manual-resume")
+            let now = playbackClock()
+            if wantsPlayback && !wasTryingToPlay { recovery.restartTimer(at: now) }
+            if !wantsPlayback { showRecoverySpinner(false) }
+            let stalled = now - recovery.lastProgress >= 5
+            if wantsPlayback && (recoveryExhausted ||
+                (stalled && !webView.isLoading &&
+                    (!hasWatchVideo || recovery.status == "missing-source" || recovery.status == "seeking"))) {
+                retryYouTubeWatch(reason: "manual-resume", manual: true)
+            } else {
+                webView.evaluateJavaScript("window.__floatYT?.command(\(wantsPlayback))", completionHandler: nil)
             }
-            webView.evaluateJavaScript("window.__floatYT?.command(\(wantsPlayback))", completionHandler: nil)
         } else if isPlaying {
             videoJS("v.pause()", youtubeCmd: "playerCommand('pause')")
         } else {
@@ -1905,20 +1956,54 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         updateTimer = nil
     }
 
-    private func pollVideoState() {
-        // Start counting at navigation, not didFinish. A <video> placeholder,
-        // stalled player or hung navigation must not suppress the fallback.
-        let now = playbackClock()
-        if isYouTubeWatch && wantsPlayback && now - lastProgress >= 20 {
-            if retryYouTubeWatch(reason: "no-playback-progress") ||
-                startYouTubeEmbedFallback(reason: "no-playback-progress") { return }
+    /// Returns true when the sample should no longer drive controls or clicks.
+    private func updateWatchPlayback(_ state: [String: Any]?, at now: TimeInterval) -> Bool {
+        hasWatchVideo = state != nil
+        if let playing = state?["userPlay"] as? Bool {
+            wantsPlayback = playing
+            recovery.restartTimer(at: now)
         }
-        guard !polling else { return }
+        if let target = state?["userTarget"] as? Double, target.isFinite { pendingSeek = target }
+        if let checkpoint = state?["checkpoint"] as? Double, checkpoint.isFinite {
+            currentVideoTime = checkpoint
+            pendingSeek = nil
+            recoveryExhausted = false
+        }
+        let previous = recovery.status
+        recovery.observe(state, at: now, wantsPlay: wantsPlayback)
+        if recovery.status != previous {
+            NSLog("[FloatVideo] Watch state \(recovery.status), content position \(currentVideoTime)s")
+        }
+        if state?["ready"] as? Bool == true { hideLoadingOverlay() }
+        let stalledFor = now - recovery.lastProgress
+        if wantsPlayback && !recoveryExhausted && recovery.timedOut(at: now) {
+            recoverPlayback(reason: recovery.status + "-timeout")
+            return true
+        }
+        showRecoverySpinner(wantsPlayback && !recoveryExhausted &&
+            (stalledFor >= 1 || (recovery.retries > 0 && state?["ready"] as? Bool != true)))
+        if !hasWatchVideo && stalledFor >= 5 {
+            isPlaying = false
+            setButtonSymbol(playPauseButton, "play.fill")
+        }
+        return !hasWatchVideo
+    }
+
+    private func pollVideoState() {
+        let now = playbackClock()
+        // Prefer the newest sample to avoid racing a just-completed seek.
+        // Keep a deadline even when the JS callback itself is hung.
+        guard !polling else {
+            if isYouTubeWatch && now - recovery.lastProgress >= 20 {
+                recoverPlayback(reason: "unresponsive-page")
+            }
+            return
+        }
         polling = true
         let generation = playbackGeneration
         let playIntent = wantsPlayback
         let js = isYouTubeWatch
-            ? "window.__floatYT?.poll(\(currentVideoTime), \(wantsPlayback))"
+            ? "window.__floatYT?.poll(\(pendingSeek ?? currentVideoTime), \(wantsPlayback))"
             : """
             (function() {
                 var v = document.querySelector('video');
@@ -1932,34 +2017,14 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
             guard let self = self, self.playbackGeneration == generation else { return }
             self.polling = false
             guard playIntent == self.wantsPlayback else { return }
-            if self.isYouTubeWatch { self.hasWatchVideo = result is [String: Any] }
-            guard let dict = result as? [String: Any] else {
-                if self.isYouTubeWatch && now - self.lastProgress >= 5 {
-                    self.isPlaying = false
-                    self.setButtonSymbol(self.playPauseButton, "play.fill")
-                }
-                return
-            }
+            let sample = result as? [String: Any]
+            if self.isYouTubeWatch && self.updateWatchPlayback(sample, at: now) { return }
+            guard let dict = sample else { return }
             if self.loadingStrategy == .youtubeEmbed, let code = dict["embedError"] as? Int {
                 self.retryYouTubeWatch(reason: "iframe-error-\(code)")
                 return
             }
             if self.isYouTubeWatch {
-                if let status = dict["status"] as? String, status != self.lastWatchStatus {
-                    self.lastWatchStatus = status
-                    NSLog("[FloatVideo] Watch state \(status), content position \(Int(self.currentVideoTime))s")
-                }
-                if let playing = dict["userPlay"] as? Bool {
-                    self.wantsPlayback = playing
-                    self.lastProgress = now
-                }
-                if dict["ready"] as? Bool == true { self.hideLoadingOverlay() }
-                if dict["progressing"] as? Bool == true || dict["ended"] as? Bool == true {
-                    self.lastProgress = now
-                }
-                if let checkpoint = dict["checkpoint"] as? Double, checkpoint.isFinite {
-                    self.currentVideoTime = checkpoint
-                }
                 if let tc = dict["tc"] as? [String: Any], self.wantsPlayback,
                    dict["ads"] as? Bool == true, self.loadingOverlay == nil,
                    self.playbackClock() - now < 0.4,
@@ -1981,7 +2046,7 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
             // Update time label
             self.timeLabel.stringValue = "\(self.formatTime(ct)) / \(self.formatTime(dur))"
             // Sync play state (observed)
-            let stalled = self.isYouTubeWatch && now - self.lastProgress >= 5
+            let stalled = self.isYouTubeWatch && (self.recoveryExhausted || now - self.recovery.lastProgress >= 5)
             self.isPlaying = !paused && !stalled && (!self.isYouTubeWatch || self.wantsPlayback)
             self.setButtonSymbol(self.playPauseButton, self.isPlaying ? "pause.fill" : "play.fill")
 

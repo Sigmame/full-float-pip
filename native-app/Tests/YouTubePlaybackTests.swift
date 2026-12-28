@@ -273,17 +273,149 @@ final class YouTubePlaybackTests: XCTestCase {
     }
 
     @MainActor
-    func testStalledMidrollFallsBackAtLastContentTime() async throws {
+    func testEmptyVideoIsNotPlayedAndReplacementWins() async throws {
+        let view = try await fixture()
+        let result = try await view.evaluateJavaScript("""
+            (() => {
+                const old = media(416);
+                tick(500);
+                old.currentTime = 417.398;
+                if (tick(1000).checkpoint !== 417.398) return false;
+                let calls = 0;
+                p.playVideo = old.play = () => { calls++; return Promise.resolve(); };
+                old.pause();
+                old.readyState = 0;
+                old.currentTime = 0;
+                window.__floatYT.command(true);
+                if (tick(500).status !== 'missing-source' || tick(2000).checkpoint || calls) return false;
+                const replacement = media(0);
+                replacement.classList.remove('html5-main-video');
+                tick(500);
+                tick(1000);
+                return window.__floatYT.video() === replacement && replacement.currentTime === 417.398 &&
+                       !replacement.paused && !old.matches('.ff-video');
+            })()
+            """)
+        XCTAssertEqual(result as? Bool, true)
+    }
+
+    @MainActor
+    func testReattachedStreamKeepsCheckpointThroughShortPlaceholder() async throws {
+        let view = try await fixture()
+        let result = try await view.evaluateJavaScript("""
+            (() => {
+                const v = media(416);
+                tick(500);
+                v.currentTime = 417.398;
+                tick(1000);
+                v.readyState = 0;
+                v.currentTime = 0;
+                tick(500);
+                v.readyState = 4;
+                v.duration = 30;
+                tick(500);
+                v.currentTime = 1;
+                if (tick(1000).checkpoint != null) return false;
+                v.duration = 600;
+                v.currentTime = 2;
+                tick(500);
+                return v.currentTime === 417.398;
+            })()
+            """)
+        XCTAssertEqual(result as? Bool, true)
+    }
+
+    @MainActor
+    func testAdLoadingAndStuckSeekAreDistinct() async throws {
+        let view = try await fixture()
+        let result = try await view.evaluateJavaScript("""
+            (() => {
+                const v = media(416);
+                Object.defineProperty(v, 'seeking', {value: false, writable: true});
+                tick(500);
+                v.currentTime = 417.398;
+                tick(1000);
+                p.classList.add('ad-showing');
+                v.readyState = 0;
+                if (tick(500).status !== 'ad-loading') return false;
+                v.readyState = 4;
+                v.currentTime = 15;
+                if (tick(500).status !== 'ad') return false;
+                p.classList.remove('ad-showing');
+                let seeks = 0;
+                p.seekTo = t => { seeks++; v.currentTime = t; v.seeking = true; };
+                v.currentTime = 0;
+                tick(500);
+                tick(1000);
+                v.readyState = 1;
+                for (let i = 0; i < 18; ++i) {
+                    const state = tick(500);
+                    if (state.status !== 'seeking' || state.progressing || state.checkpoint != null) return false;
+                }
+                v.seeking = false;
+                v.readyState = 4;
+                v.currentTime += 0.5;
+                return seeks === 1 && tick(500).checkpoint === 417.898;
+            })()
+            """)
+        XCTAssertEqual(result as? Bool, true)
+    }
+
+    func testRecoveryDeadlinesAndPause() {
+        var recovery = WatchRecovery()
+        recovery.navigated(at: 0)
+        recovery.observe(["status": "missing-source"], at: 1, wantsPlay: true)
+        XCTAssertFalse(recovery.timedOut(at: 6), "An initial placeholder is not a detached stream")
+        recovery.observe(["status": "playing", "checkpoint": 417.398, "ready": true, "progressing": true],
+                         at: 7, wantsPlay: true)
+        recovery.observe(["status": "missing-source"], at: 8, wantsPlay: true)
+        XCTAssertFalse(recovery.timedOut(at: 11.9))
+        XCTAssertTrue(recovery.timedOut(at: 12))
+        recovery.observe(["status": "ad-loading"], at: 12, wantsPlay: true)
+        XCTAssertFalse(recovery.timedOut(at: 18))
+        recovery.observe(["status": "ad", "progressing": true], at: 19, wantsPlay: true)
+        recovery.observe(["status": "seeking"], at: 20, wantsPlay: true)
+        XCTAssertFalse(recovery.timedOut(at: 27.9))
+        XCTAssertTrue(recovery.timedOut(at: 28))
+        recovery.observe(["status": "seeking"], at: 40, wantsPlay: false)
+        XCTAssertFalse(recovery.timedOut(at: 40))
+        recovery.observe(["status": "buffering"], at: 41, wantsPlay: true)
+        XCTAssertFalse(recovery.timedOut(at: 52))
+        XCTAssertTrue(recovery.timedOut(at: 60))
+    }
+
+    func testOnlySustainedContentRestoresRetryBudget() {
+        var recovery = WatchRecovery()
+        recovery.navigated(at: 0, retry: true)
+        recovery.observe(["status": "ad", "progressing": true], at: 1, wantsPlay: true)
+        recovery.observe(["status": "ad", "progressing": true], at: 10, wantsPlay: true)
+        XCTAssertEqual(recovery.retries, 1)
+        XCTAssertFalse(recovery.playedContent)
+        let sample: [String: Any] = ["status": "playing", "checkpoint": 417.398, "progressing": true]
+        recovery.observe(sample, at: 12, wantsPlay: true)
+        XCTAssertTrue(recovery.playedContent)
+        XCTAssertEqual(recovery.retries, 1)
+        recovery.observe(sample, at: 17, wantsPlay: true)
+        XCTAssertEqual(recovery.retries, 0)
+    }
+
+    @MainActor
+    func testDetachedStreamAndStuckSeekStayOnWatchPage() async throws {
         _ = NSApplication.shared
         var now: TimeInterval = 0
         let panel = FloatWindow(videoWidth: 459, videoHeight: 259, videoTitle: "Stall test",
                                 playbackClock: { now })
         defer { panel.closeWindow() }
-        panel.loadVideo(url: "about:blank?v=test", videoSrc: nil, embedUrl: nil,
-                        currentTime: 0, site: "youtube", httpServerPortProvider: { 12345 })
         let view = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? WKWebView }.first)
         let probe = FallbackProbe()
+        probe.blockWatch = true
         view.navigationDelegate = probe
+        panel.loadVideo(url: "https://www.youtube.com/watch?v=test", videoSrc: nil, embedUrl: nil,
+                        currentTime: 366, site: "youtube", httpServerPortProvider: { 12345 })
+        try await probe.waitForURL()
+        XCTAssertEqual(probe.url?.query, "v=test&t=366s")
+        probe.url = nil
+        probe.blockWatch = false
         view.loadHTMLString("""
             <!doctype html><html><body>
             <div id="movie_player"><video></video></div>
@@ -292,8 +424,9 @@ final class YouTubePlaybackTests: XCTestCase {
             performance.now = () => clock;
             const v = document.querySelector('video');
             Object.defineProperties(v, {
-                readyState: {value: 4}, videoWidth: {value: 640}, paused: {value: false},
-                currentTime: {value: 140, writable: true}, duration: {value: 500}
+                readyState: {value: 4, writable: true}, videoWidth: {value: 640}, paused: {value: false},
+                currentTime: {value: 366, writable: true}, duration: {value: 500},
+                seeking: {value: false, writable: true}
             });
             </script></body></html>
             """, baseURL: URL(string: "https://www.youtube.com/watch?v=test"))
@@ -303,19 +436,46 @@ final class YouTubePlaybackTests: XCTestCase {
                 break
             }
         }
-        _ = try await view.evaluateJavaScript("clock = 1500; v.currentTime = 141")
+        probe.blockWatch = true
+        _ = try await view.evaluateJavaScript("clock = 1500; v.currentTime = 367")
         try await Task.sleep(nanoseconds: 700_000_000)
-        _ = try await view.evaluateJavaScript("""
-            document.querySelector('#movie_player').classList.add('ad-showing');
-            v.currentTime = 15;
-            """)
+        _ = try await view.evaluateJavaScript("clock = 52000; v.currentTime = 417.398")
+        try await Task.sleep(nanoseconds: 700_000_000)
+        _ = try await view.evaluateJavaScript("v.readyState = 0; v.currentTime = 0")
+        now = 1
         try await Task.sleep(nanoseconds: 700_000_000)
         XCTAssertNil(probe.url)
-        now = 21
+        now = 5.5
         try await probe.waitForURL()
-        let url = try XCTUnwrap(probe.url)
-        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
-        XCTAssertEqual(items?.first { $0.name == "t" }?.value, "141")
+        XCTAssertEqual(probe.url?.path, "/watch")
+        XCTAssertEqual(probe.url?.query, "v=test&t=417s")
+        probe.url = nil
+        // The probe cancels navigation. Simulate the replacement page
+        // reaching the ad break, then getting stuck in a pending seek.
+        _ = try await view.evaluateJavaScript("""
+            document.querySelector('#movie_player').classList.add('ad-showing');
+            v.readyState = 4; v.currentTime = 15;
+            """)
+        now = 6
+        try await Task.sleep(nanoseconds: 700_000_000)
+        _ = try await view.evaluateJavaScript("""
+            document.querySelector('#movie_player').classList.remove('ad-showing');
+            v.seeking = true; v.currentTime = 417.398;
+            """)
+        now = 7
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertNil(probe.url)
+        now = 15.5
+        try await probe.waitForURL()
+        XCTAssertEqual(probe.url?.path, "/watch")
+        XCTAssertEqual(probe.url?.query, "v=test")
+        probe.url = nil
+        now = 38
+        try await Task.sleep(nanoseconds: 800_000_000)
+        XCTAssertNil(probe.url, "No iframe or unbounded reload loop after successful content playback")
+        panel.togglePlayPause()
+        try await probe.waitForURL()
+        XCTAssertEqual(probe.url?.query, "v=test&t=417s")
     }
 }
 

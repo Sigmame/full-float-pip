@@ -71,12 +71,19 @@ enum YouTubePlayback {
             document.querySelector('.html5-video-player');
         const inAd = p => !!p && (p.classList.contains('ad-showing') ||
                                     p.classList.contains('ad-interrupting'));
+        function hasSource(v) {
+            if (!v || v.error || v.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) return false;
+            return v.readyState > 0 || !!v.srcObject || !!v.getAttribute('src') ||
+                   !!v.querySelector('source[src]') ||
+                   (v.networkState !== HTMLMediaElement.NETWORK_EMPTY && !!v.currentSrc);
+        }
+
         function video(p = player()) {
             if (!p) return null;
             // Old ad/content nodes can stay connected. Avoid measuring the
             // area here, since our own fullscreen CSS would bias that choice.
             const candidates = Array.from(p.querySelectorAll('video'));
-            const usable = candidates.filter(v => !v.ended && !v.error && !v.hidden);
+            const usable = candidates.filter(v => !v.ended && !v.hidden && hasSource(v));
             const main = usable.filter(v => v.matches('.html5-main-video'));
             const pool = !inAd(p) && main.length ? main : usable;
             return pool.find(v => !v.paused && v.readyState >= 2) ||
@@ -142,6 +149,7 @@ enum YouTubePlayback {
         let active, source, wasAd = false, previousTime = 0;
         let stableSince = 0, lastPlay = -Infinity, resumeAt, lastContent;
         let lastSeek = -Infinity, seekAttempts = 0;
+        let userTarget = null, lostSource = false;
         function seek(p, v, seconds) {
             // The player owns the streaming buffer. Use its seek API when
             // available, with a media-element fallback for other builds.
@@ -154,8 +162,9 @@ enum YouTubePlayback {
             try { v.currentTime = seconds; } catch (_) {}
         }
         function play(p, v) {
+            if (!hasSource(v) || v.seeking) return;
             try { p?.playVideo?.(); } catch (_) {}
-            if (v && v.paused && !v.ended) v.play().catch(() => {});
+            if (v.paused && !v.ended && !v.seeking && hasSource(v)) v.play().catch(() => {});
         }
         // WebKit also receives direct clicks and keyboard controls. Respect
         // these user pauses while still recovering from a player-driven pause.
@@ -184,26 +193,34 @@ enum YouTubePlayback {
 
         function userSeek(seconds) {
             const p = player(), v = video(p);
-            if (!v || inAd(p) || !Number.isFinite(seconds)) return;
-            resumeAt = 0;
+            if (!hasSource(v) || inAd(p) || !Number.isFinite(seconds)) return;
+            userTarget = Math.max(0, Math.min(seconds, v.duration || seconds));
+            resumeAt = userTarget;
             lastContent = null;
-            seek(p, v, Math.max(0, seconds));
+            lastSeek = performance.now();
+            seekAttempts = 1;
+            seek(p, v, userTarget);
         }
 
         function poll(startAt, wantsPlay) {
             const p = player(), v = video(p), ad = inAd(p), now = performance.now();
             if (resumeAt === undefined) resumeAt = startAt;
             if (!ad || !v) clearSkip();
-            if (!v) return null;
+            if (!v) {
+                lostSource = true;
+                return ad ? {status: 'ad-loading', ads: true, ready: false} : null;
+            }
+            const attached = hasSource(v);
             const gesture = userPlay;
             userPlay = null;
             if (gesture !== null) wantsPlay = gesture;
-            const changed = active !== v || source !== v.currentSrc || ad !== wasAd;
+            const changed = active !== v || source !== v.currentSrc || ad !== wasAd ||
+                (lostSource && attached);
             if (changed) {
                 stableSince = now;
                 lastPlay = lastAttempt = -Infinity;
                 clearSkip();
-                if (wasAd && !ad) {
+                if (!ad && (wasAd || lostSource || active !== v)) {
                     if (lastContent != null) resumeAt = lastContent;
                     lastSeek = -Infinity;
                     seekAttempts = 0;
@@ -212,8 +229,9 @@ enum YouTubePlayback {
                 source = v.currentSrc;
                 wasAd = ad;
             }
+            lostSource = !attached;
             layout(p, v);
-            const ready = v.readyState >= 2 && v.videoWidth > 0 && !v.error;
+            const ready = attached && v.readyState >= 2 && v.videoWidth > 0;
             const progressing = ready && !changed && !v.seeking && !v.paused && v.currentTime > previousTime;
             previousTime = v.currentTime;
             // The same element can carry both streams. Wait out short gaps
@@ -224,8 +242,9 @@ enum YouTubePlayback {
                 // Do not rewind a successful URL start or a normal ad return.
                 // A rejected/ignored seek must not replace the saved position
                 // with a timestamp from the beginning of the video.
+                // An ad's short duration may still be visible after the
+                // player drops its ad flag. Keep the target through that gap.
                 if (resumeAt > 0 && (duration === Infinity ||
-                    (duration > 0 && resumeAt >= duration) ||
                     (v.currentTime >= resumeAt - 2 && v.currentTime <= resumeAt + 8) ||
                     (lastContent != null && v.currentTime >= resumeAt - 2))) {
                     resumeAt = 0;
@@ -245,7 +264,8 @@ enum YouTubePlayback {
                         seekAttempts++;
                         seek(p, v, resumeAt);
                     }
-                } else if (!resumeAt && progressing) {
+                } else if (!resumeAt && progressing && wantsPlay) {
+                    userTarget = null;
                     checkpoint = lastContent = v.currentTime;
                 }
             }
@@ -253,20 +273,21 @@ enum YouTubePlayback {
                 lastContent != null && Math.abs(v.duration - lastContent) <= 3;
             if (!wantsPlay) {
                 if (!v.paused) command(false);
-            } else if (!v.ended && (v.paused || !ready) && now - lastPlay >= 1500) {
+            } else if (attached && !v.seeking && !v.ended && v.paused && now - lastPlay >= 1500) {
                 lastPlay = now;
                 play(p, v);
             }
             const tc = ad && wantsPlay ? skip(p, now) : null;
-            let status = ad ? 'ad' : ended ? 'ended' : !ready ? 'buffering' :
-                resumeAt ? 'resuming' : v.paused ? 'paused' : 'playing';
+            let status = ad ? (ready && !v.seeking ? 'ad' : 'ad-loading') :
+                ended ? 'ended' : !attached ? 'missing-source' : v.seeking ? 'seeking' :
+                !ready ? 'buffering' : resumeAt ? 'resuming' : v.paused ? 'paused' : 'playing';
             if (!ready && !ad) {
                 try {
                     const code = p.getPlayerResponse?.()?.playabilityStatus?.status;
                     if (['LOGIN_REQUIRED', 'UNPLAYABLE', 'ERROR'].includes(code)) status = code;
                 } catch (_) {}
             }
-            return { status, ct: v.currentTime, dur: isFinite(v.duration) ? v.duration : 0,
+            return { status, userTarget, ct: v.currentTime, dur: isFinite(v.duration) ? v.duration : 0,
                      vol: v.volume, muted: v.muted, paused: v.paused, ready,
                      progressing: progressing && (ad || !resumeAt), checkpoint, ended,
                      ads: ad, tc, userPlay: gesture };
