@@ -49,7 +49,6 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
     private var titleLabel: NSTextField!
     private var controlBarView: NSView!
     private var playPauseButton: NSButton!
-    private var skipButton: NSButton!
     private var volumeButton: NSButton!
     private var volumeSlider: NSSlider!
     private var timeLabel: NSTextField!
@@ -164,6 +163,7 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         }
         NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification,
             object: self, queue: .main) { [weak self] _ in
+            self?.layoutControlRow()
             self?.scheduleInjectedLayoutRefresh()
         }
 
@@ -301,11 +301,17 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         controlBarView.addSubview(ppBtn)
         x += 32
 
-        // Skip 10s
-        let skipBtn = makeControlButton(x: x, symbolName: "goforward.10", action: #selector(skipForward))
-        self.skipButton = skipBtn
-        controlBarView.addSubview(skipBtn)
-        x += 32
+        // Skip 10 seconds in either direction.
+        for (symbol, action, label) in [
+            ("gobackward.10", #selector(skipBackward), "Back 10 seconds"),
+            ("goforward.10", #selector(skipForward), "Forward 10 seconds")
+        ] {
+            let button = makeControlButton(x: x, symbolName: symbol, action: action)
+            button.toolTip = label
+            button.setAccessibilityLabel(label)
+            controlBarView.addSubview(button)
+            x += 32
+        }
 
         // Volume
         let volBtn = makeControlButton(x: x, symbolName: "speaker.wave.2.fill", action: #selector(toggleMute))
@@ -324,7 +330,6 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         slider.controlSize = .small
         controlBarView.addSubview(slider)
         self.volumeSlider = slider
-        x += 64
 
         // Time label (right-aligned, left of the track menu button)
         let tLabel = NSTextField(frame: NSRect(x: width - 136, y: 8, width: 92, height: 20))
@@ -366,6 +371,7 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         container.addSubview(resizeIndicator)
 
         self.contentView = container
+        layoutControlRow()
 
         // Add tracking area for the entire window (for setting resize cursors)
         let trackingArea = NSTrackingArea(
@@ -375,6 +381,16 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
             userInfo: nil
         )
         container.addTrackingArea(trackingArea)
+    }
+
+    private func layoutControlRow() {
+        guard let slider = volumeSlider, let time = timeLabel else { return }
+        // Keep both seek buttons and mute accessible down to the 200 pt minimum.
+        let available = time.frame.maxX - slider.frame.minX - 4
+        time.isHidden = available < time.frame.width + 32
+        let sliderWidth = available - (time.isHidden ? 0 : time.frame.width)
+        slider.isHidden = sliderWidth < 32
+        slider.frame.size.width = min(60, max(0, sliderWidth))
     }
 
     private func createCircleButton(frame: NSRect, color: NSColor, action: Selector?) -> NSView {
@@ -1430,9 +1446,13 @@ class FloatWindow: NSPanel, WKNavigationDelegate {
         setButtonSymbol(playPauseButton, isPlaying ? "pause.fill" : "play.fill")
     }
 
-    @objc func skipForward() {
-        videoJS(isYouTubeWatch ? "window.__floatYT.userSeek(v.currentTime + 10)" : "v.currentTime += 10",
-                youtubeCmd: "playerCommand('seek', (window.getPlayerState()?.ct||0)+10)")
+    @objc func skipBackward() { skip(by: -10) }
+    @objc func skipForward() { skip(by: 10) }
+
+    private func skip(by seconds: Int) {
+        let target = "Math.max(0, v.currentTime + (\(seconds)))"
+        videoJS(isYouTubeWatch ? "window.__floatYT.userSeek(\(target))" : "v.currentTime = \(target)",
+                youtubeCmd: "playerCommand('seek', Math.max(0, (window.getPlayerState()?.ct || 0) + (\(seconds))))")
     }
 
     @objc func toggleMute() {
